@@ -61,7 +61,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.errors import DomainError
-from openhands.sdk.event import AgentErrorEvent, Event
+from openhands.sdk.event import AgentErrorEvent, Event, SystemPromptEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import (
@@ -78,9 +78,11 @@ from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.tool import Tool
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace import LocalWorkspace
+from openhands.tools.file_editor import FileEditorTool
 from openhands.tools.terminal import TerminalAction, TerminalObservation
 from tests.agent_server.stress.scripts import (
     SlowTestLLM,
@@ -135,6 +137,170 @@ def event_service(sample_stored_conversation, sample_agent):
         conversations_dir=Path("test_conversation_dir"),
     )
     return service
+
+
+@pytest.mark.asyncio
+async def test_persona_update_preserves_original_events_and_does_not_start_a_run(
+    event_service,
+    tmp_path,
+):
+    event_service.conversations_dir = tmp_path / "persist"
+    event_service.stored = event_service.stored.model_copy(
+        update={"workspace": LocalWorkspace(working_dir=tmp_path)}
+    )
+    await event_service.start()
+    try:
+        await event_service.send_message(
+            Message(
+                role="user", content=[TextContent(text="Retain this conversation.")]
+            ),
+            run=False,
+        )
+        conversation = event_service.get_conversation()
+        before = {
+            event.id: event.model_dump_json()
+            for event in conversation.state.events
+            if isinstance(event, (MessageEvent, SystemPromptEvent))
+        }
+        await event_service.update_persona("A fictional human who speaks playfully.")
+        assert isinstance(conversation.agent, Agent)
+        assert conversation.agent.persona == "A fictional human who speaks playfully."
+        prompt = conversation.state.view.events[0]
+        assert isinstance(prompt, SystemPromptEvent)
+        assert "A fictional human" in prompt.system_prompt.text
+        after = {
+            event.id: event.model_dump_json()
+            for event in conversation.state.events
+            if isinstance(event, (MessageEvent, SystemPromptEvent))
+        }
+        assert after == before
+        assert conversation.state.execution_status == ConversationExecutionStatus.IDLE
+    finally:
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["run", "goal", "gateway"])
+async def test_persona_update_rejects_active_run_and_closed_service(
+    event_service, tmp_path, source
+):
+    event_service.conversations_dir = tmp_path / "persist"
+    event_service.stored = event_service.stored.model_copy(
+        update={"workspace": LocalWorkspace(working_dir=tmp_path)}
+    )
+    await event_service.start()
+    task = asyncio.create_task(asyncio.Event().wait())
+    if source == "run":
+        event_service._run_task = task
+    elif source == "goal":
+        event_service._goal_loop_task = task
+    else:
+        event_service._active_gateway_runs = 1
+    try:
+        with pytest.raises(DomainError) as error:
+            await event_service.update_persona("Must not alter an active run.")
+        assert status_for(error.value) == 409
+        conversation = event_service.get_conversation()
+        assert isinstance(conversation.agent, Agent)
+        assert conversation.agent.persona is None
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        event_service._run_task = None
+        event_service._goal_loop_task = None
+        event_service._active_gateway_runs = 0
+        await event_service.close()
+    with pytest.raises(DomainError) as error:
+        await event_service.update_persona("Must not revive a closed service.")
+    assert status_for(error.value) == 503
+
+
+@pytest.mark.asyncio
+async def test_capability_update_preserves_history_and_is_idempotent_during_active_work(
+    event_service, tmp_path
+):
+    event_service.conversations_dir = tmp_path / "persist"
+    event_service.stored = event_service.stored.model_copy(
+        update={"workspace": LocalWorkspace(working_dir=tmp_path)}
+    )
+    await event_service.start()
+    try:
+        await event_service.send_message(
+            Message(role="user", content=[TextContent(text="Keep the original chat.")]),
+            run=False,
+        )
+        conversation = event_service.get_conversation()
+        original = conversation.agent
+        before = {
+            event.id: event.model_dump_json() for event in conversation.state.events
+        }
+        source = original.model_copy(update={"tools": [Tool(name=FileEditorTool.name)]})
+        await event_service.update_capabilities(source)
+        updated = conversation.agent
+        assert FileEditorTool.name in updated.tools_map
+        assert updated.llm is original.llm
+        assert {
+            event.id: event.model_dump_json()
+            for event in conversation.state.events
+            if event.id in before
+        } == before
+        event_service._active_gateway_runs = 1
+        await event_service.update_capabilities(source)
+        assert conversation.agent is updated
+        with pytest.raises(DomainError) as error:
+            await event_service.update_capabilities(
+                source.model_copy(
+                    update={"tools": [*source.tools, Tool(name="terminal")]}
+                )
+            )
+        assert status_for(error.value) == 409
+    finally:
+        event_service._active_gateway_runs = 0
+        await event_service.close()
+    with pytest.raises(DomainError) as error:
+        await event_service.update_capabilities(source)
+    assert status_for(error.value) == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["run", "goal", "gateway"])
+async def test_assistant_append_rejects_active_work_and_closed_service(
+    event_service, tmp_path, source
+):
+    event_service.conversations_dir = tmp_path / "persist"
+    event_service.stored = event_service.stored.model_copy(
+        update={"workspace": LocalWorkspace(working_dir=tmp_path)}
+    )
+    await event_service.start()
+    task = asyncio.create_task(asyncio.Event().wait())
+    if source == "run":
+        event_service._run_task = task
+    elif source == "goal":
+        event_service._goal_loop_task = task
+    else:
+        event_service._active_gateway_runs = 1
+    try:
+        with pytest.raises(DomainError) as error:
+            await event_service.append_assistant_message(
+                str(uuid4()), "Do not interrupt."
+            )
+        assert status_for(error.value) == 409
+        assert not any(
+            isinstance(event, MessageEvent)
+            for event in event_service.get_conversation().state.events
+        )
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        event_service._run_task = None
+        event_service._goal_loop_task = None
+        event_service._active_gateway_runs = 0
+        await event_service.close()
+    with pytest.raises(DomainError) as error:
+        await event_service.append_assistant_message(str(uuid4()), "Do not revive.")
+    assert status_for(error.value) == 503
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,32 @@ def test_public_openapi_export_is_deterministic() -> None:
     assert first.endswith("\n")
 
 
+def test_persona_updates_are_an_additive_public_configuration_contract() -> None:
+    document = build_public_openapi()
+    schemas = document["components"]["schemas"]
+    operation = document["paths"]["/api/conversations/{conversation_id}/persona"][
+        "post"
+    ]
+    assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/SetPersonaRequest"
+    }
+    assert {"200", "400", "404", "409", "503"} <= set(operation["responses"])
+    request = schemas["SetPersonaRequest"]
+    assert request["required"] == ["persona"]
+    assert {"type": "null"} in request["properties"]["persona"]["anyOf"]
+    assert schemas["PersonaUpdateRequest"]["properties"]["run"]["const"] is False
+    event_input = document["paths"]["/api/conversations/{conversation_id}/events"][
+        "post"
+    ]["requestBody"]["content"]["application/json"]["schema"]
+    assert {_schema_ref_name(variant) for variant in event_input["oneOf"]} == {
+        "PersonaUpdateRequest",
+        "AgentCapabilitiesUpdateRequest",
+        "AssistantMessageRequest",
+        "SendMessageRequest",
+    }
+    assert "system_prompt_override" in schemas["ConversationInfo"]["properties"]
+
+
 def test_mcp_contract_has_named_maps_variants_and_discriminators() -> None:
     document = build_public_openapi()
     schemas = document["components"]["schemas"]

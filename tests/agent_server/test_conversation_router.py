@@ -2484,6 +2484,72 @@ def test_update_secrets_with_mixed_formats(
 # --- switch_profile endpoint tests ---
 
 
+@pytest.mark.parametrize(
+    "persona", ["A fictional human character with a playful voice.", None]
+)
+def test_update_conversation_persona_success(
+    client,
+    mock_conversation_service,
+    mock_event_service,
+    sample_conversation_id,
+    persona,
+):
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    mock_event_service.update_persona = AsyncMock()
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/persona",
+            json={"persona": persona},
+        )
+        assert response.status_code == 200
+        mock_event_service.update_persona.assert_awaited_once_with(persona)
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "payload", [{}, {"persona": " "}, {"persona": 123}, {"persona": "x" * 32001}]
+)
+def test_update_conversation_persona_rejects_invalid_input(
+    client,
+    mock_conversation_service,
+    sample_conversation_id,
+    payload,
+):
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/persona", json=payload
+        )
+        assert response.status_code == 422
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_update_conversation_persona_missing_conversation(
+    client,
+    mock_conversation_service,
+    sample_conversation_id,
+):
+    mock_conversation_service.get_event_service.return_value = None
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/persona",
+            json={"persona": "A new character."},
+        )
+        assert response.status_code == 404
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_switch_conversation_profile_success(
     client, mock_conversation_service, mock_event_service, sample_conversation_id
 ):

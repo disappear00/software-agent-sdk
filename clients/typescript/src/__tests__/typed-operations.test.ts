@@ -45,6 +45,16 @@ describe('typed clients for the seven uncovered operations (real HTTP)', () => {
           return;
         }
         switch (url.pathname) {
+          case '/api/conversations/conv-1/assistant_messages':
+            jsonResponse(res, 200, {
+              kind: 'MessageEvent',
+              id: JSON.parse(body).event_id,
+              llm_message: {
+                role: 'assistant',
+                content: [{ type: 'text', text: JSON.parse(body).text }],
+              },
+            });
+            return;
           case '/api/conversations/conv-1/events/batch': {
             const ids = JSON.parse(body) as string[];
             jsonResponse(
@@ -55,6 +65,8 @@ describe('typed clients for the seven uncovered operations (real HTTP)', () => {
             return;
           }
           case '/api/conversations/conv-1/load_plugin':
+          case '/api/conversations/conv-1/persona':
+          case '/api/conversations/conv-1/events':
             jsonResponse(res, 200, { success: true });
             return;
           case '/api/git/commits':
@@ -100,6 +112,50 @@ describe('typed clients for the seven uncovered operations (real HTTP)', () => {
     expect(requests[0].url).toBe('/api/conversations/conv-1/events/batch');
     expect(JSON.parse(requests[0].body)).toEqual(['e1', 'missing', 'e2']);
     expect(requests[0].headers['x-session-api-key']).toBe('sess');
+  });
+
+  it('updatePersona sends a configuration update, supports resetting, and propagates failures', async () => {
+    const client = new ConversationClient({ host, apiKey: 'sess' });
+    await expect(
+      client.updatePersona('conv-1', { persona: 'A fictional librarian.' })
+    ).resolves.toEqual({ success: true });
+    expect(requests[0]).toMatchObject({ method: 'POST', url: '/api/conversations/conv-1/persona' });
+    expect(JSON.parse(requests[0].body)).toEqual({ persona: 'A fictional librarian.' });
+    expect(requests[0].headers['x-session-api-key']).toBe('sess');
+    await client.updatePersona('conv-1', { persona: null });
+    expect(JSON.parse(requests[1].body)).toEqual({ persona: null });
+    failPath = '/api/conversations/conv-1/persona';
+    await expect(
+      client.updatePersona('conv-1', { persona: 'Do not ignore errors.' })
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('refreshProfileCapabilities sends an eventless configuration command and propagates failures', async () => {
+    const client = new ConversationClient({ host, apiKey: 'sess' });
+    await client.refreshProfileCapabilities('conv-1', 'profile-id');
+    expect(JSON.parse(requests[0].body)).toEqual({
+      kind: 'AgentCapabilitiesUpdate',
+      agent_profile_id: 'profile-id',
+      run: false,
+    });
+    expect(requests[0].headers['x-session-api-key']).toBe('sess');
+    failPath = '/api/conversations/conv-1/events';
+    await expect(client.refreshProfileCapabilities('conv-1', 'profile-id')).rejects.toMatchObject({
+      status: 400,
+    });
+  });
+
+  it('appendAssistantMessage sends a stable identity without a user message or run', async () => {
+    const client = new ConversationClient({ host, apiKey: 'sess' });
+    const input = { event_id: '620ea28b-2380-4149-94e7-3b74a6f11554', text: 'A public remark.' };
+    const result = await client.appendAssistantMessage('conv-1', input);
+    expect(result.id).toBe(input.event_id);
+    expect(result.llm_message.role).toBe('assistant');
+    expect(JSON.parse(requests[0].body)).toEqual(input);
+    failPath = '/api/conversations/conv-1/assistant_messages';
+    await expect(client.appendAssistantMessage('conv-1', input)).rejects.toMatchObject({
+      status: 400,
+    });
   });
 
   it('batchGetEvents handles empty ids and propagates server errors', async () => {

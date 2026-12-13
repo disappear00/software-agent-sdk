@@ -71,6 +71,14 @@ Code should satisfy the repository review checkpoints before the PR is opened:
   exception (ACP agents, subscription/Codex transport).
 
 ## Repository Memory
+- `AgentCapabilitiesUpdate` is an explicit `run=false` configuration command on
+  the existing event transport. Resolve only the conversation's own stable agent
+  profile and apply registered tool/selected-skill additions through
+  `LocalConversation.update_capabilities`; preserve persona, LLM, runtime MCP/client
+  tools, original events and active HEAD. Do not copy profile secrets or integration
+  permissions. Already-applied updates are idempotent, including during active work;
+  actual changes require idle admission and reject configured tool removal or
+  reconfiguration. Keep the public OpenAPI and TypeScript client in sync.
 - Invoke integration CLI runners from the repository root with `uv run python -m tests.integration.run_infer` (and module names for compliance/report helpers). File-path execution omits the repository root from Python imports and can fail before argument parsing; `tests/cross/test_integration_runner_workflow.py` checks real workflow entrypoints with `--help` and no `PYTHONPATH`.
 
 - Async LLM completions propagate through the full call chain: `LLM.acompletion()`/`LLM.aresponses()` → `_atransport_call()` (litellm `acompletion`/`aresponses`) → `RetryMixin.retry_decorator()` (tenacity `retry`, which wraps coroutines natively — there is no separate async retry path) → condenser `acondense()` → `Agent.astep()` → `LocalConversation.arun()` → `EventService.run()`. Every async method has a sync counterpart; base classes provide default delegations to sync so custom subclasses work without changes. Token callbacks use `AnyTokenCallbackType` (union of sync/async) with `_invoke_token_callback()` for transparent dispatch.

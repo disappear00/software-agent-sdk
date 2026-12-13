@@ -16,6 +16,12 @@ import {
 import type { HookConfig } from '../hooks';
 import type { ACPEffortOption } from './acp-model-discovery';
 import type { LaunchedAgentProfile, LaunchedProfile } from './agent-profile';
+export type {
+  SetPersonaRequest,
+  PersonaUpdateRequest,
+  AgentCapabilitiesUpdateRequest,
+  AppendAssistantMessageRequest,
+} from '../generated/agent-server-schema';
 
 export enum ConversationSortOrder {
   CREATED_AT = 'CREATED_AT',
@@ -57,6 +63,8 @@ export interface ConversationInfo {
   activated_knowledge_skills: string[];
   invoked_skills?: string[];
   agent: AgentBase;
+  /** Effective static prompt used by the model; original prompt events are immutable. */
+  system_prompt_override?: string | null;
   workspace: unknown;
   persistence_dir: string;
   max_iterations?: number;

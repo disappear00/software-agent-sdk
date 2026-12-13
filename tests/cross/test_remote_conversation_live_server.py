@@ -62,6 +62,7 @@ from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import MessageToolCall
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
+from openhands.sdk.settings import OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import AgentDefinition
 from openhands.sdk.subagent.registry import (
@@ -89,6 +90,272 @@ def _assert_secret(value: "str | SecretStr", expected: str) -> None:
         assert value.get_secret_value() == expected
     else:
         assert value == expected
+
+
+def test_default_agent_http_send_recovers_after_windows_state_reader_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    if os.name != "nt":
+        pytest.skip("Requires Windows delete-sharing semantics")
+    agent = OpenHandsAgentSettings(
+        llm=LLM(model="gpt-4o-mini"),
+        agent_context=AgentContext(
+            load_user_skills=False,
+            load_project_skills=False,
+            load_public_skills=False,
+            system_message_suffix="Synthetic default-agent context. " * 20000,
+        ),
+    ).create_agent()
+    with live_server_env(
+        tmp_path,
+        monkeypatch,
+        config_overrides={"secret_key": "state-write-test-secret"},
+    ) as environment:
+        with httpx.Client(base_url=environment["host"], timeout=30) as client:
+            created = client.post(
+                "/api/conversations",
+                json={
+                    "agent": agent.model_dump(mode="json"),
+                    "workspace": {
+                        "kind": "LocalWorkspace",
+                        "working_dir": str(tmp_path / "workspace"),
+                    },
+                    "autotitle": False,
+                    "worktree": False,
+                },
+            )
+            created.raise_for_status()
+            conversation_id = UUID(created.json()["id"])
+            route = f"/api/conversations/{conversation_id}"
+
+            def send(text: str):
+                return client.post(
+                    f"{route}/events",
+                    json={
+                        "role": "user",
+                        "content": [{"type": "text", "text": text}],
+                        "run": False,
+                    },
+                )
+
+            send("Original synthetic history.").raise_for_status()
+            state_file = (
+                tmp_path / "conversations" / conversation_id.hex / "base_state.json"
+            )
+            real_replace = os.replace
+            denials: list[int] = []
+            with state_file.open(encoding="utf-8") as reader:
+
+                def release_on_denial(src, dst):
+                    try:
+                        real_replace(src, dst)
+                    except OSError as error:
+                        if os.name != "nt" or Path(dst) != state_file:
+                            raise
+                        denials.append(error.winerror)
+                        reader.close()
+                        raise
+
+                monkeypatch.setattr(os, "replace", release_on_denial)
+                response = send("Save this new turn once.")
+                assert response.status_code == 200
+            assert len(denials) == 1 and denials[0] in (5, 32, 33)
+            events = client.get(
+                f"{route}/events/search", params={"kind": "MessageEvent", "limit": 100}
+            ).json()["items"]
+            assert sorted(
+                event["llm_message"]["content"][0]["text"] for event in events
+            ) == ["Original synthetic history.", "Save this new turn once."]
+            info = client.get(route).json()
+            assert info["id"] == str(conversation_id)
+            assert info["agent"]["llm"]["model"] == "gpt-4o-mini"
+            assert info["agent"].get("persona") is None
+            assert info.get("system_prompt_override") is None
+
+
+def test_remote_persona_updates_retain_raw_history_and_fork_over_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+        tools=[],
+        persona="Original fictional character.",
+    )
+    with live_server_env(
+        tmp_path, monkeypatch, config_overrides={"secret_key": "persona-test-secret"}
+    ) as environment:
+        workspace = RemoteWorkspace(
+            host=environment["host"], working_dir=str(tmp_path / "workspace")
+        )
+        created = workspace.client.post(
+            "/api/conversations",
+            json={
+                "agent": agent.model_dump(mode="json"),
+                "workspace": {
+                    "kind": "LocalWorkspace",
+                    "working_dir": workspace.working_dir,
+                },
+                "autotitle": False,
+                "worktree": False,
+            },
+        )
+        created.raise_for_status()
+        conversation = RemoteConversation.attach(
+            workspace, UUID(created.json()["id"]), visualizer=None
+        )
+        try:
+            conversation.send_message("Keep the original conversation and message.")
+            path = f"/api/conversations/{conversation.id}"
+            response = workspace.client.get(
+                f"{path}/events/search", params={"limit": 100}
+            )
+            response.raise_for_status()
+            before = {
+                event["id"]: event
+                for event in response.json()["items"]
+                if event["kind"] in ("MessageEvent", "SystemPromptEvent")
+            }
+            root = next(
+                event
+                for event in before.values()
+                if event["kind"] == "SystemPromptEvent"
+            )
+            root = workspace.client.get(f"{path}/events/{root['id']}").json()
+            persona = "A new fictional human librarian, retaining the same memories."
+            conversation.update_persona(persona)
+            assert isinstance(conversation.agent, Agent)
+            assert conversation.agent.persona == persona
+            info = workspace.client.get(path).json()
+            assert persona in info["system_prompt_override"]
+            assert info["id"] == str(conversation.id)
+            assert workspace.client.get(f"{path}/events/{root['id']}").json() == root
+            fork = workspace.client.post(f"{path}/fork", json={})
+            fork.raise_for_status()
+            assert fork.json()["agent"]["persona"] == persona
+            assert persona in fork.json()["system_prompt_override"]
+            command = workspace.client.post(
+                f"{path}/events",
+                json={"kind": "PersonaUpdate", "persona": None, "run": False},
+            )
+            command.raise_for_status()
+            assert workspace.client.get(path).json()["agent"]["persona"] is None
+            after = workspace.client.get(
+                f"{path}/events/search", params={"limit": 100}
+            ).json()["items"]
+            assert {
+                event["id"]: event
+                for event in after
+                if event["kind"] in ("MessageEvent", "SystemPromptEvent")
+            } == before
+            assert (
+                "conversation_persona_updates_v1"
+                in workspace.client.get("/server_info").json()["capabilities"]
+            )
+        finally:
+            conversation.close()
+            workspace.client.close()
+
+
+def test_remote_assistant_append_is_idempotent_over_real_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+        tools=[],
+        agent_context=AgentContext(
+            load_user_skills=False, load_project_skills=False, load_public_skills=False
+        ),
+    )
+    with live_server_env(
+        tmp_path, monkeypatch, config_overrides={"secret_key": "assistant-message-test"}
+    ) as environment:
+        workspace = RemoteWorkspace(
+            host=environment["host"], working_dir=str(tmp_path / "workspace")
+        )
+        created = workspace.client.post(
+            "/api/conversations",
+            json={
+                "agent": agent.model_dump(mode="json"),
+                "workspace": {
+                    "kind": "LocalWorkspace",
+                    "working_dir": workspace.working_dir,
+                },
+                "autotitle": False,
+                "worktree": False,
+            },
+        )
+        created.raise_for_status()
+        event_id = str(uuid4())
+        received: list[Event] = []
+        delivered = threading.Event()
+
+        def on_event(event: Event) -> None:
+            if event.id == event_id:
+                received.append(event)
+                delivered.set()
+
+        conversation = RemoteConversation.attach(
+            workspace, UUID(created.json()["id"]), callbacks=[on_event], visualizer=None
+        )
+        try:
+            conversation.send_message("Keep the original user message.")
+            message = conversation.append_assistant_message(
+                event_id, "A public proactive remark."
+            )
+            assert delivered.wait(5), "Public assistant event was not delivered over WS"
+            assert received == [message]
+            assert (
+                conversation.append_assistant_message(
+                    event_id, "A public proactive remark."
+                )
+                == message
+            )
+            route = f"/api/conversations/{conversation.id}"
+            command = workspace.client.post(
+                f"{route}/events",
+                json={
+                    "kind": "AssistantMessage",
+                    "event_id": event_id,
+                    "text": "A public proactive remark.",
+                    "run": False,
+                },
+            )
+            command.raise_for_status()
+            events = workspace.client.get(
+                f"{route}/events/search", params={"limit": 100}
+            ).json()["items"]
+            assert sum(event["id"] == event_id for event in events) == 1
+            assert (
+                sum(
+                    event["kind"] == "MessageEvent"
+                    and event["llm_message"]["role"] == "user"
+                    for event in events
+                )
+                == 1
+            )
+            assert message.llm_message.role == "assistant"
+            different = workspace.client.post(
+                f"{route}/assistant_messages",
+                json={"event_id": event_id, "text": "Different public content."},
+            )
+            assert different.status_code == 409
+            conversation.close()
+            conversation = RemoteConversation.attach(
+                workspace, UUID(created.json()["id"]), visualizer=None
+            )
+            assert (
+                conversation.append_assistant_message(
+                    event_id, "A public proactive remark."
+                )
+                == message
+            )
+            assert (
+                "conversation_assistant_messages_v1"
+                in workspace.client.get("/server_info").json()["capabilities"]
+            )
+        finally:
+            conversation.close()
+            workspace.client.close()
 
 
 @pytest.mark.parametrize("context_mib", [2, 17])

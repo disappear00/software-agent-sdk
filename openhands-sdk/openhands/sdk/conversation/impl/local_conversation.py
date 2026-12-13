@@ -10,10 +10,12 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
+from uuid import UUID
 
 from openhands.sdk.agent.acp_agent import ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
+from openhands.sdk.context.agent_context import AgentContext
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
@@ -41,6 +43,7 @@ from openhands.sdk.conversation.visualizer import (
     DefaultConversationVisualizer,
 )
 from openhands.sdk.credential import CredentialBindingError
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -140,9 +143,10 @@ from openhands.sdk.subagent import (
     register_file_agents,
     register_plugin_agents,
 )
-from openhands.sdk.tool import ToolDefinition
-from openhands.sdk.tool.builtins import InvokeSkillTool
+from openhands.sdk.tool import Tool, ToolDefinition
+from openhands.sdk.tool.builtins import BUILT_IN_TOOL_CLASSES, InvokeSkillTool
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.tool.registry import resolve_tool
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import client_context
@@ -1136,6 +1140,10 @@ class LocalConversation(BaseConversation):
                 )
             # Full rebuild: the copied events may need property enforcement
             # (same posture as cold load).
+            if agent is None:
+                fork_conv._state.system_prompt_override = (
+                    self._state.system_prompt_override
+                )
             fork_conv._state.rebuild_view()
 
             # Copy runtime state that accumulated during the source
@@ -2191,6 +2199,228 @@ class LocalConversation(BaseConversation):
             update={"usage_id": condenser.llm.usage_id},
         )
         return condenser.model_copy(update={"llm": condenser_llm})
+
+    def update_capabilities(
+        self,
+        tools: Sequence[Tool],
+        *,
+        skills: Sequence[Skill] | None = None,
+        disabled_skills: Sequence[str] | None = None,
+        tool_concurrency_limit: int | None = None,
+        include_default_tools: Sequence[str] | None = None,
+    ) -> None:
+        """Add configured tools/skills without replacing history, persona or LLM.
+
+        Existing configured tools cannot be removed or reconfigured. Runtime
+        MCP/client tools and their executors remain owned by this conversation.
+        Call only while idle; the persisted configuration is inherited by forks.
+        """
+        if (
+            not self.agent.supports_openhands_tools
+            or self.agent.system_prompt is not None
+        ):
+            raise ValueError(
+                "Capability updates require an OpenHands agent without system_prompt."
+            )
+        if self._state.execution_status == ConversationExecutionStatus.RUNNING:
+            raise ValueError(
+                "Cannot update capabilities while the conversation is running."
+            )
+        if tool_concurrency_limit is not None and tool_concurrency_limit < 1:
+            raise ValueError("tool_concurrency_limit must be positive.")
+        desired = {tool.name: tool for tool in tools}
+        if len(desired) != len(tools):
+            raise ValueError("Duplicate configured tool names.")
+        for existing in self.agent.tools:
+            if existing.name not in desired:
+                raise ValueError("Configured tools cannot be removed mid-conversation.")
+            if desired[existing.name] != existing:
+                raise ValueError(
+                    "Existing configured tools cannot be changed mid-conversation."
+                )
+        self._ensure_agent_ready()
+        self._state.acquire()
+        original_agent = self.agent
+        original_prompt = self._state.system_prompt_override
+        added: list[ToolDefinition] = []
+        try:
+            if (
+                self._state.execution_status == ConversationExecutionStatus.RUNNING
+                or self._step_holds_state_lock
+                or (self._arun_task is not None and not self._arun_task.done())
+            ):
+                raise ValueError(
+                    "Cannot update capabilities while the conversation is running."
+                )
+            existing_names = {tool.name for tool in self.agent.tools}
+            for spec in tools:
+                if spec.name not in existing_names:
+                    added.extend(resolve_tool(spec, self._state))
+            changes: dict[str, Any] = {"tools": list(tools)}
+            if include_default_tools is not None:
+                classes = list(
+                    dict.fromkeys(
+                        [*self.agent.include_default_tools, *include_default_tools]
+                    )
+                )
+                for name in classes:
+                    tool_class = BUILT_IN_TOOL_CLASSES.get(name)
+                    if tool_class is None:
+                        raise ValueError(f"Unknown built-in tool class: {name}")
+                    if tool_class.name not in self.agent.tools_map and not any(
+                        tool.name == tool_class.name for tool in added
+                    ):
+                        added.extend(tool_class.create(self._state))
+                changes["include_default_tools"] = classes
+            if skills is not None or disabled_skills is not None:
+                context = self.agent.agent_context or AgentContext()
+                denied = (
+                    list(disabled_skills)
+                    if disabled_skills is not None
+                    else context.disabled_skills
+                )
+                merged = {
+                    skill.name: skill
+                    for skill in [*context.skills, *(skills or [])]
+                    if skill.name not in denied
+                }
+                changes["agent_context"] = context.model_copy(
+                    update={"skills": list(merged.values()), "disabled_skills": denied}
+                )
+                if (
+                    any(
+                        skill.is_agentskills_format
+                        and not skill.disable_model_invocation
+                        for skill in merged.values()
+                    )
+                    and InvokeSkillTool.name not in self.agent.tools_map
+                ):
+                    added.extend(InvokeSkillTool.create(self._state))
+            if tool_concurrency_limit is not None:
+                changes["tool_concurrency_limit"] = tool_concurrency_limit
+            candidate = self.agent.model_copy(update=changes)
+            candidate.add_runtime_tools(added)
+            with self._state:
+                self._state.agent = candidate
+                self._state.system_prompt_override = candidate.static_system_message
+                self._state.rebuild_view()
+            self.agent = candidate
+        except BaseException:
+            self.agent = original_agent
+            with self._state:
+                self._state.agent = original_agent
+                self._state.system_prompt_override = original_prompt
+                self._state.rebuild_view()
+            self._close_runtime_tools(added)
+            raise
+        finally:
+            self._state.release()
+
+    def update_persona(self, persona: str | None) -> None:
+        """Update this agent's character without replacing its conversation history.
+
+        The new static prompt is persisted as an LLM-view override. Original
+        SystemPromptEvent records and the active branch HEAD remain unchanged.
+        ACP agents and inline system prompts are not supported. A running
+        conversation must be paused or finished before updating its persona.
+        """
+        from openhands.sdk.agent.agent import Agent
+
+        if not isinstance(self.agent, Agent):
+            raise ValueError("Persona updates are only supported for OpenHands agents.")
+        if self.agent.system_prompt is not None:
+            raise ValueError("Cannot update persona when system_prompt is set.")
+        if persona is not None and (not persona.strip() or len(persona) > 32000):
+            raise ValueError("Persona must be nonblank and at most 32000 characters.")
+        if self._state.execution_status == ConversationExecutionStatus.RUNNING:
+            raise ValueError("Cannot update persona while the conversation is running.")
+        self._ensure_agent_ready()
+        self._state.acquire()
+        original_agent = self.agent
+        original_prompt = self._state.system_prompt_override
+        try:
+            if (
+                self._state.execution_status == ConversationExecutionStatus.RUNNING
+                or self._step_holds_state_lock
+                or (self._arun_task is not None and not self._arun_task.done())
+            ):
+                raise ValueError(
+                    "Cannot update persona while the conversation is running."
+                )
+            candidate = self.agent.model_copy(update={"persona": persona})
+            prompt = candidate.static_system_message
+            with self._state:
+                self._state.agent = candidate
+                self._state.system_prompt_override = prompt
+                self._state.rebuild_view()
+            self.agent = candidate
+        except Exception:
+            with self._state:
+                self._state.agent = original_agent
+                self._state.system_prompt_override = original_prompt
+                self._state.rebuild_view()
+            raise
+        finally:
+            self._state.release()
+
+    def append_assistant_message(self, event_id: str, text: str) -> MessageEvent:
+        """Append public assistant content once, without a user turn or model run."""
+        event_id = str(UUID(event_id))
+        if not text.strip() or len(text) > 2000:
+            raise ValueError(
+                "Assistant text must be nonblank and at most 2000 characters."
+            )
+        if isinstance(self.agent, ACPAgent):
+            raise ValueError("External assistant messages are not supported for ACP.")
+        if self._state.execution_status not in (
+            ConversationExecutionStatus.IDLE,
+            ConversationExecutionStatus.FINISHED,
+        ):
+            raise Conflict("Cannot append assistant content during an active run.")
+        self._ensure_agent_ready()
+        with self._state:
+            if (
+                self._state.execution_status
+                not in (
+                    ConversationExecutionStatus.IDLE,
+                    ConversationExecutionStatus.FINISHED,
+                )
+                or self._step_holds_state_lock
+                or (self._arun_task is not None and not self._arun_task.done())
+            ):
+                raise Conflict("Cannot append assistant content during an active run.")
+            try:
+                existing = self._state.events[self._state.events.get_index(event_id)]
+            except KeyError:
+                existing = None
+            if existing is not None:
+                if (
+                    not isinstance(existing, MessageEvent)
+                    or existing.sender != f"external-assistant:{event_id}"
+                    or existing.llm_message
+                    != Message(role="assistant", content=[TextContent(text=text)])
+                ):
+                    raise Conflict(
+                        "Assistant message identity already has different content."
+                    )
+                if self._state.head_is_empty or not any(
+                    event.id == event_id
+                    for event in self._state.events.path_to_root(
+                        self._state.leaf_event_id
+                    )
+                ):
+                    raise Conflict("Assistant message exists on another branch.")
+                return existing
+            event = MessageEvent(
+                id=event_id,
+                source="agent",
+                sender=f"external-assistant:{event_id}",
+                llm_message=Message(role="assistant", content=[TextContent(text=text)]),
+            )
+            self._on_event(event)
+            stored = self._state.events[self._state.events.get_index(event_id)]
+            assert isinstance(stored, MessageEvent)
+            return stored
 
     def _reject_llm_switch_on_acp(self) -> None:
         # The ACP subprocess owns its model; swapping OpenHands' LLM would only

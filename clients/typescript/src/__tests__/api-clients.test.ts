@@ -608,7 +608,12 @@ describe('Auxiliary API clients', () => {
           { status: 200, headers: { 'content-type': 'application/json' } }
         )
       )
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
       .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }));
 
     const client = new ConversationClient({ host: 'http://example.com' });
@@ -1864,6 +1869,33 @@ describe('Auxiliary API clients', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ llm }),
+      })
+    );
+  });
+
+  it('RemoteConversation.updatePersona refreshes the agent without a chat message', async () => {
+    const agent = new Agent({ llm: { model: 'gpt-4o', api_key: 'k' } });
+    const workspace = new RemoteWorkspace({ host: 'http://example.com', workingDir: '/tmp' });
+    const conversation = new RemoteConversation(agent, workspace, { conversationId: 'conv-123' });
+    const updated = { kind: 'Agent', llm: agent.llm, persona: 'A fictional librarian.' };
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'conv-123', agent: updated }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      ) as typeof fetch;
+    await conversation.updatePersona(updated.persona);
+    expect(conversation.agent).toEqual(updated);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      1,
+      'http://example.com/api/conversations/conv-123/persona',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ persona: updated.persona }),
       })
     );
   });

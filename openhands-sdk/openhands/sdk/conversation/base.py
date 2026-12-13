@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from openhands.sdk.agent.base import AgentBase
     from openhands.sdk.conversation.secret_registry import SecretRegistry
     from openhands.sdk.conversation.state import ConversationExecutionStatus
+    from openhands.sdk.event import MessageEvent
     from openhands.sdk.hooks import HookConfig
 
 
@@ -289,6 +290,20 @@ class BaseConversation(ABC):
     def set_confirmation_policy(self, policy: ConfirmationPolicyBase) -> None:
         """Set the confirmation policy for the conversation."""
         ...
+
+    def update_persona(self, persona: str | None) -> None:
+        """Update an idle OpenHands conversation's character, preserving history.
+
+        Pass ``None`` to restore the built-in persona. Inline ``system_prompt``
+        and ACP agents are unsupported. Subsequent LLM requests use the updated
+        static prompt; original system-prompt events and branch HEAD are retained.
+        Custom conversation implementations may opt into this capability.
+        """
+        raise NotImplementedError("This conversation does not support persona updates.")
+
+    def append_assistant_message(self, event_id: str, text: str) -> "MessageEvent":
+        """Append externally generated public assistant text with a durable UUID."""
+        raise NotImplementedError("This conversation cannot append assistant messages.")
 
     @abstractmethod
     def set_security_analyzer(self, analyzer: SecurityAnalyzerBase | None) -> None:

@@ -26,12 +26,14 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     MessageEvent,
     ObservationEvent,
+    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.io import FileStore, InMemoryFileStore, LocalFileStore
+from openhands.sdk.llm import TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import drop_mcp_servers_without_endpoint
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
@@ -144,6 +146,13 @@ class ConversationState(OpenHandsModel):
             "This is persisted to allow resuming conversations and "
             "check agent configuration to handle e.g., tool changes, "
             "LLM changes, etc."
+        ),
+    )
+    system_prompt_override: str | None = Field(
+        default=None,
+        description=(
+            "Current static system prompt after an explicit persona update. "
+            "Applies to the LLM view without changing original stored events."
         ),
     )
     workspace: BaseWorkspace = Field(
@@ -521,6 +530,7 @@ class ConversationState(OpenHandsModel):
         with self._view_lock:
             leaf = self._resolve_active_leaf()
             if leaf == self._view_branch_leaf:
+                self._apply_system_prompt_override()
                 return self._view
 
             # Fast path: cached leaf is an ancestor of the new leaf (linear
@@ -538,6 +548,7 @@ class ConversationState(OpenHandsModel):
                     for evt in reversed(tail):
                         self._view.append_event(evt)
                     self._view_branch_leaf = leaf
+                    self._apply_system_prompt_override()
                     return self._view
             except Exception:
                 logger.warning(
@@ -551,7 +562,48 @@ class ConversationState(OpenHandsModel):
             # from the failure above → full rebuild from the active branch.
             self._view = View.from_events(self._events.path_to_root(leaf))
             self._view_branch_leaf = leaf
+            self._apply_system_prompt_override()
             return self._view
+
+    def _apply_system_prompt_override(self) -> None:
+        if self.system_prompt_override is None:
+            return
+        if (
+            self._view.events
+            and isinstance(self._view.events[0], SystemPromptEvent)
+            and self._view.events[0].system_prompt.text == self.system_prompt_override
+        ):
+            return
+        prompt = next(
+            (
+                event
+                for event in self._view.events
+                if isinstance(event, SystemPromptEvent)
+            ),
+            None,
+        )
+        if prompt is None:
+            prompt = next(
+                (
+                    event
+                    for event in self._events
+                    if isinstance(event, SystemPromptEvent)
+                ),
+                None,
+            )
+        if prompt is None:
+            return
+        replacement = prompt.model_copy(
+            update={"system_prompt": TextContent(text=self.system_prompt_override)}
+        )
+        self._view.events = [
+            replacement,
+            *(
+                event
+                for event in self._view.events
+                if not isinstance(event, SystemPromptEvent)
+            ),
+        ]
 
     def enforced_view_snapshot(self) -> View:
         """Return an isolated view with incomplete tool-call batches removed."""
@@ -572,6 +624,7 @@ class ConversationState(OpenHandsModel):
             branch = self._events.path_to_root(leaf)
             self._view = View.from_events(branch)
             self._view_branch_leaf = leaf
+            self._apply_system_prompt_override()
 
     @property
     def env_observation_persistence_dir(self) -> str | None:

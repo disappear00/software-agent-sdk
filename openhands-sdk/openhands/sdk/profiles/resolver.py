@@ -133,6 +133,7 @@ class AgentProfileDiagnostics(BaseModel):
 
     # Redacted resolved settings, present iff ``valid``.
     resolved_settings: dict[str, Any] | None = None
+    resolved_agent_tools: list[Tool] | None = None
 
 
 def _server_names(mcp_config: dict[str, MCPServer]) -> list[str]:

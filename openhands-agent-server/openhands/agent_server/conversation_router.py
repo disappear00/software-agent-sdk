@@ -41,6 +41,7 @@ from openhands.agent_server.models import (
     AddMCPServersRequest,
     AddModelRouterRouteRequest,
     AgentResponseResult,
+    AppendAssistantMessageRequest,
     AskAgentRequest,
     AskAgentResponse,
     ConversationInfo,
@@ -50,6 +51,7 @@ from openhands.agent_server.models import (
     ForkConversationRequest,
     NavigateConversationRequest,
     SetConfirmationPolicyRequest,
+    SetPersonaRequest,
     SetSecurityAnalyzerRequest,
     StartChildConversationRequest,
     StartChildConversationResponse,
@@ -74,9 +76,11 @@ from openhands.sdk.errors import (
     Invalid,
     NotFound,
     RateLimited,
+    Unavailable,
     Unprocessable,
     UpstreamTimeout,
 )
+from openhands.sdk.event import MessageEvent
 from openhands.sdk.launch import AgentLaunchError, LaunchStoreError
 from openhands.sdk.llm import (
     ModelRouterStatus,
@@ -98,6 +102,33 @@ from openhands.sdk.utils.cipher import Cipher
 
 conversation_catalog_router = APIRouter(prefix="/conversations", tags=["Conversations"])
 conversation_router = APIRouter(prefix="/conversations", tags=["Conversations"])
+
+
+@conversation_router.post(
+    "/{conversation_id}/assistant_messages",
+    responses=error_responses(
+        {
+            NotFound: "Conversation not found",
+            Conflict: "Conversation is busy or the identity has different content",
+            Invalid: "Unsupported agent or invalid assistant content",
+            Unavailable: "Conversation service is unavailable",
+        }
+    ),
+)
+async def append_assistant_message(
+    conversation_id: UUID,
+    request: AppendAssistantMessageRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> MessageEvent:
+    """Append public assistant content once without running or adding a user turn."""
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    return await event_service.append_assistant_message(
+        str(request.event_id), request.text
+    )
+
+
 _OBSERVABILITY_SPAN_NAME_ADAPTER = TypeAdapter(ConversationObservabilitySpanName)
 _OBSERVABILITY_TAGS_ADAPTER = TypeAdapter(ConversationObservabilityTags)
 _OBSERVABILITY_METADATA_ADAPTER = TypeAdapter(ConversationObservabilityMetadata)
@@ -630,6 +661,36 @@ async def set_conversation_security_analyzer(
     if event_service is None:
         raise NotFound()
     await event_service.set_security_analyzer(request.security_analyzer)
+    return Success()
+
+
+@conversation_router.post(
+    "/{conversation_id}/persona",
+    responses=error_responses(
+        {
+            NotFound: "Conversation not found",
+            Conflict: "Conversation or goal run is active",
+            Invalid: "Agent does not support persona updates",
+            Unavailable: "Conversation service is closing or unavailable",
+        }
+    ),
+)
+async def update_conversation_persona(
+    conversation_id: UUID,
+    request: SetPersonaRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Apply a persona to an existing OpenHands conversation.
+
+    Keeps the conversation ID, original event log, branch HEAD, tools and model.
+    Only the current LLM-view system prompt changes. The update persists across
+    restart and is inherited by ordinary forks. Pause or finish an active run
+    before updating. ACP and inline system prompts are unsupported.
+    """
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    await event_service.update_persona(request.persona)
     return Success()
 
 

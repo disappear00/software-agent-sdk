@@ -198,6 +198,8 @@ export interface AgentProfileDiagnostics {
 
   // Redacted resolved settings, present iff valid.
   resolved_settings: Record<string, unknown> | null;
+  /** Configured specs after agent assembly, excluding separately included built-ins. */
+  resolved_agent_tools?: { name: string; params: Record<string, unknown> }[] | null;
 }
 
 // ── Launch provenance ──────────────────────────────────────────────────────

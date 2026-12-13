@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
+    get_cipher,
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
@@ -31,11 +32,20 @@ from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
 )
+from openhands.agent_server.launch import (
+    launch_error,
+    server_launch_stores,
+    target_launch_runtime,
+)
 from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
+    AgentCapabilitiesUpdateRequest,
     AskUserAnswerRequest,
+    AssistantMessageRequest,
     ConfirmationResponseRequest,
+    ConversationInput,
     EventSortOrder,
+    PersonaUpdateRequest,
     ReactionRequest,
     SendMessageRequest,
     Success,
@@ -43,6 +53,7 @@ from openhands.agent_server.models import (
 from openhands.agent_server.openai.usage import token_usage_delta
 from openhands.agent_server.persistence import (
     FileSettingsStore,
+    PersistedSettings,
     SettingsStore,
     run_store,
 )
@@ -61,6 +72,9 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, finalize, resolve
+from openhands.sdk.profiles.resolver import ProfileNotFound
+from openhands.sdk.utils.cipher import Cipher
 
 
 event_read_router = APIRouter(
@@ -267,18 +281,28 @@ async def batch_get_conversation_events_via_post(
     "",
     responses=error_responses(
         {
-            Conflict: "Gateway run in progress; message not saved",
+            Conflict: "Active run; message not saved or persona not changed",
             RateLimited: "Message saved but server run capacity is full",
+            Invalid: "Agent does not support persona updates",
+            Unavailable: "Conversation service is unavailable",
         }
     ),
 )
 async def send_message(
     conversation_id: UUID,
-    request: SendMessageRequest,
+    request: ConversationInput,
     event_service: EventService = Depends(get_event_service),
     context: ServerContext = Depends(get_server_context),
+    cipher: Cipher | None = Depends(get_cipher),
 ) -> Success:
-    """Send a message to a conversation.
+    """Send a user message or an explicit persona/assistant-message command.
+
+    PersonaUpdate applies the same update as POST /persona, without saving a
+    user message or running the agent. It requires run=false. Other requests
+    retain the original message contract.
+
+    AssistantMessage appends only public assistant text once using its UUID;
+    it requires run=false and never adds a user turn or invokes the model.
 
     A 409 response means a gateway run is active and the message was not saved.
     If starting the run returns 429, the message is already saved. Retry the
@@ -291,6 +315,42 @@ async def send_message(
     and a sender in a project may only message its own project's
     conversations (422 otherwise).
     """
+    if isinstance(request, AgentCapabilitiesUpdateRequest):
+        profile = event_service.stored.launched_agent_profile
+        if profile is None or str(profile.agent_profile_id) != str(
+            request.agent_profile_id
+        ):
+            raise Invalid(
+                "Capability updates must use the conversation's own agent profile."
+            )
+        settings = (
+            await run_store(context.stores.settings.load_existing)
+            or PersistedSettings()
+        )
+
+        def materialize_capabilities():
+            return finalize(
+                resolve(
+                    request.agent_profile_id,
+                    server_launch_stores(settings, context.stores, cipher),
+                ),
+                target_launch_runtime(context.config),
+            ).agent
+
+        try:
+            candidate = await asyncio.to_thread(materialize_capabilities)
+        except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as exc:
+            raise launch_error(exc) from exc
+        await event_service.update_capabilities(candidate)
+        return Success()
+    if isinstance(request, AssistantMessageRequest):
+        await event_service.append_assistant_message(
+            str(request.event_id), request.text
+        )
+        return Success()
+    if isinstance(request, PersonaUpdateRequest):
+        await event_service.update_persona(request.persona)
+        return Success()
     content = list(request.content)
     sender: str | None = None
     if request.sender_conversation_id is not None:

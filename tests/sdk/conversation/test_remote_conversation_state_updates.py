@@ -1,6 +1,6 @@
 """Tests for RemoteConversation state update handling."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pydantic import SecretStr
 
@@ -23,6 +23,42 @@ def create_test_agent() -> Agent:
     """Create a test agent for testing."""
     llm = LLM(model="gpt-4o-mini", api_key=SecretStr("test-key"), usage_id="test-llm")
     return Agent(llm=llm, tools=[])
+
+
+def test_remote_persona_update_refreshes_agent_without_sending_a_message():
+    agent = create_test_agent()
+    client = create_mock_http_client()
+    with (
+        patch("httpx.Client", return_value=client),
+        patch(
+            "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+        ),
+    ):
+        conversation = RemoteConversation(
+            agent=agent,
+            workspace=RemoteWorkspace(working_dir="/tmp", host="http://localhost:3000"),
+            visualizer=None,
+        )
+        updated = agent.model_copy(update={"persona": "A fictional librarian."})
+        response = Mock()
+        response.json.return_value = {"agent": updated.model_dump(mode="json")}
+        client.request.side_effect = lambda *args, **kwargs: response
+        client.request.reset_mock()
+        try:
+            conversation.update_persona(updated.persona)
+            assert isinstance(conversation.agent, Agent)
+            assert conversation.agent.persona == updated.persona
+            state_agent = conversation.state.agent
+            assert isinstance(state_agent, Agent)
+            assert state_agent.persona == updated.persona
+            calls = client.request.call_args_list
+            assert [(call.args[0], call.args[1]) for call in calls] == [
+                ("POST", f"/api/conversations/{conversation.id}/persona"),
+                ("GET", f"/api/conversations/{conversation.id}"),
+            ]
+            assert calls[0].kwargs["json"] == {"persona": updated.persona}
+        finally:
+            conversation.close()
 
 
 def test_update_state_from_event_with_full_state():

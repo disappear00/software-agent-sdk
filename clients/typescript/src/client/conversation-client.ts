@@ -22,13 +22,21 @@ import type {
   ForkConversationRequest,
   NavigateConversationRequest,
   SetConfirmationPolicyRequest,
+  SetPersonaRequest,
+  AppendAssistantMessageRequest,
+  AgentCapabilitiesUpdateRequest,
   SetSecurityAnalyzerRequest,
   StartGoalRequest,
   UpdateConversationRequest,
   UpdateSecretsRequest,
 } from '../models/conversation';
 import type { ConfirmationPolicyBase } from '../types/base';
-import type { AskUserAnswerEvent, ReactionEmoji, ReactionEvent } from '../events/types';
+import type {
+  AskUserAnswerEvent,
+  ReactionEmoji,
+  ReactionEvent,
+  MessageEvent,
+} from '../events/types';
 import type {
   AgentServerBatchEventsResponse,
   AgentServerLoadPluginResponse,
@@ -442,6 +450,37 @@ export class ConversationClient {
   async updateSecrets(conversationId: string, request: UpdateSecretsRequest): Promise<Success> {
     const response = await this.client.post<Success>(
       `/api/conversations/${conversationId}/secrets`,
+      request
+    );
+    return response.data;
+  }
+
+  /** Update an idle OpenHands conversation's persona without changing its history. */
+  async updatePersona(conversationId: string, request: SetPersonaRequest): Promise<Success> {
+    const response = await this.client.post<Success>(
+      `/api/conversations/${conversationId}/persona`,
+      request
+    );
+    return response.data;
+  }
+
+  /** Refresh an idle conversation's tools/skills from its own current agent profile. */
+  async refreshProfileCapabilities(conversationId: string, agentProfileId: string): Promise<void> {
+    const request: AgentCapabilitiesUpdateRequest = {
+      kind: 'AgentCapabilitiesUpdate',
+      agent_profile_id: agentProfileId,
+      run: false,
+    };
+    await this.sendEvent(conversationId, request, { run: false });
+  }
+
+  /** Idempotently append public assistant text without a user turn or model run. */
+  async appendAssistantMessage(
+    conversationId: string,
+    request: AppendAssistantMessageRequest
+  ): Promise<MessageEvent> {
+    const response = await this.client.post<MessageEvent>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/assistant_messages`,
       request
     );
     return response.data;

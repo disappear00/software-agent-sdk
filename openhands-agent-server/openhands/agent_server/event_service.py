@@ -86,8 +86,10 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict, Invalid, Unavailable
 from openhands.sdk.event import (
     AgentErrorEvent,
+    MessageEvent,
     ObservationBaseEvent,
     ReactionEvent,
     StreamingDeltaEvent,
@@ -2310,6 +2312,107 @@ class EventService:
                 logger.debug("Confirmation accepted but conversation already running")
         else:
             await self.reject_pending_actions(request.reason)
+
+    async def update_capabilities(self, source: AgentBase) -> None:
+        """Apply profile-selected additions, without changing model or transcript."""
+        async with self._run_lock:
+            if self._closing or self._conversation is None:
+                raise Unavailable("Conversation is unavailable for capability updates.")
+            if (
+                not isinstance(self._conversation, LocalConversation)
+                or not source.supports_openhands_tools
+            ):
+                raise Invalid(
+                    "Capability updates require a local OpenHands conversation."
+                )
+            current = self._conversation.agent
+            context = source.agent_context
+            current_context = current.agent_context
+            if (
+                all(tool in current.tools for tool in source.tools)
+                and current.tool_concurrency_limit == source.tool_concurrency_limit
+                and set(source.include_default_tools)
+                <= set(current.include_default_tools)
+                and (
+                    context is None
+                    or (
+                        current_context is not None
+                        and all(
+                            skill in current_context.skills for skill in context.skills
+                        )
+                        and current_context.disabled_skills == context.disabled_skills
+                    )
+                )
+            ):
+                return
+            if (
+                (self._run_task is not None and not self._run_task.done())
+                or (
+                    self._goal_loop_task is not None and not self._goal_loop_task.done()
+                )
+                or self._active_gateway_runs
+                or await self._get_execution_status()
+                == ConversationExecutionStatus.RUNNING
+            ):
+                raise Conflict(
+                    "Cannot update capabilities while a conversation run is active."
+                )
+            tools = {tool.name: tool for tool in current.tools}
+            tools.update((tool.name, tool) for tool in source.tools)
+            try:
+                await self.run_state_op(
+                    partial(
+                        self._conversation.update_capabilities,
+                        list(tools.values()),
+                        skills=context.skills if context else None,
+                        disabled_skills=context.disabled_skills if context else None,
+                        tool_concurrency_limit=source.tool_concurrency_limit,
+                        include_default_tools=source.include_default_tools,
+                    ),
+                )
+            except ValueError as error:
+                raise Invalid(str(error)) from error
+
+    async def update_persona(self, persona: str | None) -> None:
+        """Apply a character update without admitting a run or changing history."""
+        async with self._run_lock:
+            if self._closing or self._conversation is None:
+                raise Unavailable("Conversation is not available for persona updates.")
+            if (
+                (self._run_task is not None and not self._run_task.done())
+                or (
+                    self._goal_loop_task is not None and not self._goal_loop_task.done()
+                )
+                or self._active_gateway_runs
+                or await self._get_execution_status()
+                == ConversationExecutionStatus.RUNNING
+            ):
+                raise Conflict(
+                    "Cannot update persona while a conversation run is active."
+                )
+            try:
+                await self.run_state_op(self._conversation.update_persona, persona)
+            except ValueError as error:
+                raise Invalid(str(error)) from error
+
+    async def append_assistant_message(self, event_id: str, text: str) -> MessageEvent:
+        async with self._run_lock:
+            if self._closing or self._conversation is None:
+                raise Unavailable("Conversation is unavailable.")
+            if (
+                (self._run_task is not None and not self._run_task.done())
+                or (
+                    self._goal_loop_task is not None and not self._goal_loop_task.done()
+                )
+                or self._active_gateway_runs
+            ):
+                raise Conflict("Cannot append assistant content during an active run.")
+            try:
+                return await self.run_state_op(
+                    self._conversation.append_assistant_message, event_id, text
+                )
+            except ValueError as error:
+                raise Invalid(str(error)) from error
 
     async def react(
         self,

@@ -89,7 +89,7 @@ export interface RemoteConversationOptions extends BaseConversationOptions {
  * ```
  */
 export class RemoteConversation implements IConversation {
-  public readonly agent: AgentBase;
+  public agent: AgentBase;
   private _workspace: RemoteWorkspace;
   private _conversationId?: string;
   private _state?: RemoteState;
@@ -529,6 +529,24 @@ export class RemoteConversation implements IConversation {
 
     const request: UpdateSecretsRequest = { secrets: secretObjects };
     await this.client.post(`/api/conversations/${this.id}/secrets`, request);
+  }
+
+  /** Update the character for subsequent requests without rewriting original events. */
+  async updatePersona(persona: string | null): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/persona`, { persona });
+    this.agent = (await this.state.refresh()).agent;
+  }
+
+  async appendAssistantMessage(
+    eventId: string,
+    text: string
+  ): Promise<import('../events/types').MessageEvent> {
+    const response = await this.client.post<import('../events/types').MessageEvent>(
+      `/api/conversations/${this.id}/assistant_messages`,
+      { event_id: eventId, text }
+    );
+    await this.state.refresh();
+    return response.data;
   }
 
   async startWebSocketClient(): Promise<void> {

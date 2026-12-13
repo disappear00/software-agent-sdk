@@ -3,10 +3,10 @@ from __future__ import annotations
 from abc import ABC
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, field_validator
 
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
@@ -381,6 +381,13 @@ class ConversationInfo(_ConversationInfoBase):
         ...,
         description="The agent running in the conversation.",
     )
+    system_prompt_override: str | None = Field(
+        default=None,
+        description=(
+            "Effective static prompt after a persona update. Original system-prompt "
+            "events remain immutable; subsequent model requests use this override."
+        ),
+    )
     client_tools: list[ClientToolSpec] = Field(
         default_factory=list,
         description=(
@@ -594,6 +601,81 @@ class UpdateSecretsRequest(BaseModel):
                 converted[key] = value
 
         return converted
+
+
+class SetPersonaRequest(BaseModel):
+    """Explicit character update; None restores the agent's built-in persona."""
+
+    model_config = ConfigDict(extra="forbid")
+    persona: str | None = Field(max_length=32000)
+
+    @field_validator("persona")
+    @classmethod
+    def validate_persona(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Persona must not be blank.")
+        return value
+
+
+class PersonaUpdateRequest(SetPersonaRequest):
+    """Configuration command accepted by the existing events POST transport."""
+
+    kind: Literal["PersonaUpdate"]
+    run: Literal[False] = False
+
+
+class AgentCapabilitiesUpdateRequest(BaseModel):
+    """Refresh tools and selected skills from the conversation's own profile."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["AgentCapabilitiesUpdate"]
+    agent_profile_id: UUID
+    run: Literal[False] = False
+
+
+class AppendAssistantMessageRequest(BaseModel):
+    """Idempotently append externally generated public assistant content."""
+
+    model_config = ConfigDict(extra="forbid")
+    event_id: UUID
+    text: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Assistant text must not be blank.")
+        return value
+
+
+class AssistantMessageRequest(AppendAssistantMessageRequest):
+    kind: Literal["AssistantMessage"]
+    run: Literal[False] = False
+
+
+def _conversation_input_kind(value: Any) -> str:
+    if isinstance(value, AgentCapabilitiesUpdateRequest) or (
+        isinstance(value, dict) and value.get("kind") == "AgentCapabilitiesUpdate"
+    ):
+        return "capabilities"
+    if isinstance(value, AssistantMessageRequest) or (
+        isinstance(value, dict) and value.get("kind") == "AssistantMessage"
+    ):
+        return "assistant"
+    if isinstance(value, PersonaUpdateRequest) or (
+        isinstance(value, dict) and value.get("kind") == "PersonaUpdate"
+    ):
+        return "persona"
+    return "message"
+
+
+type ConversationInput = Annotated[
+    Annotated[AgentCapabilitiesUpdateRequest, Tag("capabilities")]
+    | Annotated[PersonaUpdateRequest, Tag("persona")]
+    | Annotated[AssistantMessageRequest, Tag("assistant")]
+    | Annotated[SendMessageRequest, Tag("message")],
+    Discriminator(_conversation_input_kind),
+]
 
 
 class SetConfirmationPolicyRequest(BaseModel):

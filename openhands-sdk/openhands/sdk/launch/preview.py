@@ -97,6 +97,8 @@ def preview_launch(
         diagnostics.llm_profile_resolved = True
         diagnostics.llm_api_key_set = _api_key_set(settings.llm)
     context = launched.agent.agent_context
+    if isinstance(profile, OpenHandsAgentProfile):
+        diagnostics.resolved_agent_tools = list(launched.agent.tools)
     diagnostics.resolved_skills = [s.name for s in context.skills] if context else []
     if diagnostics.errors:
         return diagnostics

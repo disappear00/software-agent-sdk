@@ -95,6 +95,181 @@ def mock_event_service():
     return service
 
 
+def test_persona_command_updates_configuration_without_saving_a_message(
+    client,
+    mock_event_service,
+    sample_conversation_id,
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events",
+            json={
+                "kind": "PersonaUpdate",
+                "persona": "A new fictional character.",
+                "run": False,
+            },
+        )
+        assert response.status_code == 200
+        mock_event_service.update_persona.assert_awaited_once_with(
+            "A new fictional character."
+        )
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_assistant_command_does_not_save_a_user_message(
+    client, mock_event_service, sample_conversation_id
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    event_id = uuid4()
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events",
+            json={
+                "kind": "AssistantMessage",
+                "event_id": str(event_id),
+                "text": "A public proactive remark.",
+                "run": False,
+            },
+        )
+        assert response.status_code == 200
+        mock_event_service.append_assistant_message.assert_awaited_once_with(
+            str(event_id), "A public proactive remark."
+        )
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_capability_command_cannot_target_a_different_profile_or_save_a_user_turn(
+    client, mock_event_service, sample_conversation_id
+):
+    profile_id = uuid4()
+    mock_event_service.stored = SimpleNamespace(
+        launched_agent_profile=SimpleNamespace(agent_profile_id=uuid4())
+    )
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events",
+            json={
+                "kind": "AgentCapabilitiesUpdate",
+                "agent_profile_id": str(profile_id),
+                "run": False,
+            },
+        )
+        assert response.status_code == 400
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "kind": "AgentCapabilitiesUpdate",
+            "agent_profile_id": "not-a-uuid",
+            "run": False,
+        },
+        {
+            "kind": "AgentCapabilitiesUpdate",
+            "agent_profile_id": str(uuid4()),
+            "run": True,
+        },
+        {
+            "kind": "AgentCapabilitiesUpdate",
+            "agent_profile_id": str(uuid4()),
+            "run": False,
+            "persona": "Do not replace persona",
+        },
+    ],
+)
+def test_invalid_capability_command_is_not_a_user_message(
+    client, mock_event_service, sample_conversation_id, payload
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events", json=payload
+        )
+        assert response.status_code == 422
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "kind": "AssistantMessage",
+            "event_id": "not-a-uuid",
+            "text": "Hello",
+            "run": False,
+        },
+        {
+            "kind": "AssistantMessage",
+            "event_id": str(uuid4()),
+            "text": " ",
+            "run": False,
+        },
+        {
+            "kind": "AssistantMessage",
+            "event_id": str(uuid4()),
+            "text": "Hello",
+            "run": True,
+        },
+    ],
+)
+def test_invalid_assistant_command_does_not_become_an_empty_user_message(
+    client, mock_event_service, sample_conversation_id, payload
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events", json=payload
+        )
+        assert response.status_code == 422
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"kind": "PersonaUpdate", "persona": " ", "run": False},
+        {"kind": "PersonaUpdate", "persona": "A new character", "run": True},
+        {"kind": "PersonaUpdate", "run": False},
+        {
+            "kind": "PersonaUpdate",
+            "persona": "A new character",
+            "run": False,
+            "role": "user",
+        },
+    ],
+)
+def test_invalid_persona_command_cannot_fall_back_to_an_empty_user_message(
+    client,
+    mock_event_service,
+    sample_conversation_id,
+    payload,
+):
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events", json=payload
+        )
+        assert response.status_code == 422
+        mock_event_service.update_persona.assert_not_awaited()
+        mock_event_service.send_message.assert_not_awaited()
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_gateway_deadline_includes_cold_conversation_load(client, monkeypatch):
     monkeypatch.setattr(event_router_module, "_GATEWAY_RUN_TIMEOUT_SECONDS", 0.02)
     event_service = AsyncMock(spec=EventService)

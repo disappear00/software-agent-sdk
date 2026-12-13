@@ -48,6 +48,7 @@ from openhands.sdk.conversation.visualizer import (
     ConversationVisualizerBase,
     DefaultConversationVisualizer,
 )
+from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.acp_tool_call import ACPToolCallEvent
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
@@ -1704,6 +1705,27 @@ class RemoteConversation(BaseConversation):
             json=payload,
         )
         self._state.refresh_from_server()
+
+    def update_persona(self, persona: str | None) -> None:
+        """Apply a persona update through the server without sending a chat turn."""
+        _send_request(
+            self._client,
+            "POST",
+            f"{CONVERSATIONS_PATH}/{self._id}/persona",
+            json={"persona": persona},
+        )
+        self._state.refresh_from_server()
+        self.agent = self._state.agent
+
+    def append_assistant_message(self, event_id: str, text: str) -> MessageEvent:
+        response = _send_request(
+            self._client,
+            "POST",
+            f"{CONVERSATIONS_PATH}/{self._id}/assistant_messages",
+            json={"event_id": event_id, "text": text},
+        )
+        self._state.refresh_from_server()
+        return MessageEvent.model_validate(response.json())
 
     def set_security_analyzer(self, analyzer: SecurityAnalyzerBase | None) -> None:
         """Set the security analyzer for the remote conversation."""
