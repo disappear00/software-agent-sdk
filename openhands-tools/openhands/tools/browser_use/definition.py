@@ -162,7 +162,9 @@ class BrowserNavigateAction(BrowserAction):
 
 BROWSER_NAVIGATE_DESCRIPTION = """Navigate to a URL in the browser.
 
-This tool allows you to navigate to any web page. You can optionally open the URL in a new tab.
+Open a web page in the current tab or a new tab. Direct file:// URLs are not supported.
+To inspect local HTML, use the project's existing HTTP preview or start a temporary
+preview serving only the relevant project files on 127.0.0.1, then open its HTTP URL.
 
 Parameters:
 - url: The URL to navigate to (required)
@@ -778,7 +780,8 @@ class BrowserStopRecordingTool(
 BROWSER_PROMPT_GUIDANCE = """\
 <BROWSER_TOOLS>
 You have a browser for navigating pages and interacting with web UIs.
-* Try curl/wget/fetch first. Use the browser only when simpler tools fail or the page requires JS/interaction.
+* For local HTML visual checks, use the project's HTTP preview. If none is running, start one in the background in the workspace runtime, bound to 127.0.0.1 and serving only the relevant project files. Open the HTTP URL and call `browser_get_state(include_screenshot=true)`. Do not use `file://`.
+* For fetching text, try curl/wget/fetch first. Use the browser for visual checks, JS, or interaction.
 * ALWAYS call `browser_get_state` before EVERY `browser_click` or `browser_type` — indices change after each action. Flow: navigate → get_state → interact → get_state → get_content.
 * Max 10 browser actions per sub-task. If stuck, switch approach entirely.
 * If 20+ total steps without converging, stop exploring and commit to your best answer.

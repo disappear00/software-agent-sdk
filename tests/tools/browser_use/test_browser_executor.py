@@ -94,8 +94,9 @@ def slow_service():
         server.server_close()
 
 
-def test_browser_executor_initialization():
+def test_browser_executor_initialization(monkeypatch):
     """Test that BrowserToolExecutor initializes correctly."""
+    monkeypatch.delenv("BROWSER_USE_DISABLE_EXTENSIONS", raising=False)
     with patch.object(
         BrowserToolExecutor,
         "_ensure_chromium_available",
@@ -105,6 +106,7 @@ def test_browser_executor_initialization():
 
     assert executor._config["headless"] is True
     assert executor._config["allowed_domains"] == []
+    assert executor._config["enable_default_extensions"] is False
     assert executor._initialized is False
     assert executor._server is not None
     assert executor._async_executor is not None
@@ -157,6 +159,20 @@ async def test_browser_executor_action_routing_navigate(
 
     mock_navigate.assert_called_once_with("https://example.com", False)
     assert_browser_observation_success(result, "Navigation successful")
+
+
+@pytest.mark.parametrize(
+    "url", ["file:///tmp/index.html", "FILE:///D:/site/index.html"]
+)
+def test_local_file_navigation_returns_preview_guidance_without_launching_browser(
+    mock_browser_executor, url
+):
+    with patch.object(mock_browser_executor, "_ensure_initialized") as initialize:
+        result = mock_browser_executor(BrowserNavigateAction(url=url))
+
+    assert_browser_observation_error(result, "file://")
+    assert "http://127.0.0.1" in result.text
+    initialize.assert_not_called()
 
 
 @patch("openhands.tools.browser_use.impl.BrowserToolExecutor.click")

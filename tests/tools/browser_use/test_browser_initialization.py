@@ -122,6 +122,7 @@ class TestBrowserInitialization:
                 headless=False,
                 allowed_domains=["example.com"],
                 session_timeout_minutes=60,
+                enable_default_extensions=True,
                 custom_param="test",
             )
 
@@ -130,6 +131,7 @@ class TestBrowserInitialization:
                 "allowed_domains": ["example.com"],
                 "executable_path": "/usr/bin/chromium",
                 "chromium_sandbox": True,  # Enabled for non-root
+                "enable_default_extensions": True,
                 "custom_param": "test",
                 "user_data_dir": executor._config["user_data_dir"],
             }

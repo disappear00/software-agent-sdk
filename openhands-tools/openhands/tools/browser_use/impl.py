@@ -516,6 +516,11 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
                     "(required for root). This reduces security isolation."
                 )
 
+            # browser-use downloads these optional extensions synchronously
+            # during launch, which can stall the browser's event loop offline.
+            if "BROWSER_USE_DISABLE_EXTENSIONS" not in os.environ:
+                config.setdefault("enable_default_extensions", False)
+
             self._config = {
                 "headless": headless,
                 "allowed_domains": allowed_domains or [],
@@ -648,6 +653,16 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
             result = ""
             # Route to appropriate method based on action type
             if isinstance(action, BrowserNavigateAction):
+                if action.url.lstrip().lower().startswith("file:"):
+                    return BrowserObservation.from_text(
+                        text=(
+                            "Direct file:// navigation is not supported. For workspace "
+                            "HTML, use a local preview server bound to loopback and "
+                            "navigate to its http://127.0.0.1:<port>/ URL instead."
+                        ),
+                        is_error=True,
+                        full_output_save_dir=self.full_output_save_dir,
+                    )
                 result = await self.navigate(action.url, action.new_tab)
             elif isinstance(action, BrowserClickAction):
                 result = await self.click(action.index, action.new_tab)
